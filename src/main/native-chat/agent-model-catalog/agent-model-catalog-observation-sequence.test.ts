@@ -112,6 +112,7 @@ it('only one owner issues from a ledger, and a later owner continues above every
   const firstLedger = ledger()
   const one = createAgentModelCatalogObservationSequence(true)
   one.attach(firstLedger)
+  one.reconcile(0)
   expect(one.next()).toBe(1)
   expect(existsSync(join(dir, LEDGER))).toBe(true)
 
@@ -120,6 +121,7 @@ it('only one owner issues from a ledger, and a later owner continues above every
   onTestFinished(() => rivalLedger.close())
   const rival = createAgentModelCatalogObservationSequence(true)
   rival.attach(rivalLedger)
+  rival.reconcile(0)
   expect(rivalLedger.owns()).toBe(false)
   expect(rival.issued()).toBeUndefined()
   expect(rival.next()).toBeUndefined()
@@ -136,6 +138,7 @@ it('only one owner issues from a ledger, and a later owner continues above every
   onTestFinished(() => laterLedger.close())
   const later = createAgentModelCatalogObservationSequence(true)
   later.attach(laterLedger)
+  later.reconcile(0)
   expect(later.next()).toBe(2 * AGENT_MODEL_CATALOG_OBSERVATION_BLOCK + 1)
 })
 
@@ -182,6 +185,7 @@ it('a write lock held elsewhere refuses the reservation, and the next one contin
   const dir = await stateDir()
   const ledger = createAgentModelCatalogObservationLedger(dir)
   onTestFinished(() => ledger.close())
+  ledger.settle?.(false)
   expect(ledger.reserve(1, 4)).toEqual({ start: 1, limit: 4 })
   const writer = otherConnection(dir)
   writer.exec('BEGIN IMMEDIATE')
@@ -195,6 +199,7 @@ it('a COMMIT that cannot complete issues nothing and leaves the stored reservati
   const dir = await stateDir()
   const ledger = createAgentModelCatalogObservationLedger(dir)
   onTestFinished(() => ledger.close())
+  ledger.settle?.(false)
   expect(ledger.reserve(1, 4)).toEqual({ start: 1, limit: 4 })
   // A reader's shared lock lets BEGIN IMMEDIATE and the update through but blocks the commit.
   const reader = otherConnection(dir)
@@ -247,6 +252,7 @@ it('migrates the legacy JSON high-water mark without deleting the original', asy
 it('never recreates a deleted reservation row', async () => {
   const dir = await stateDir()
   const ledger = createAgentModelCatalogObservationLedger(dir)
+  ledger.settle?.(false)
   expect(ledger.reserve(1, 4)).toEqual({ start: 1, limit: 4 })
   ledger.close()
   const db = new SyncDatabase(join(dir, LEDGER))
@@ -265,4 +271,77 @@ it('refuses a corrupt legacy reservation', async () => {
   onTestFinished(() => ledger.close())
   expect(ledger.reserved()).toBeNull()
   expect(ledger.reserve(1, 4)).toBeNull()
+})
+
+function removeLedgerAndMarker(dir: string): void {
+  for (const name of [
+    LEDGER,
+    `${LEDGER}-journal`,
+    'agent-model-catalog-observation-seq.initialized'
+  ]) {
+    rmSync(join(dir, name), { force: true })
+  }
+}
+
+it('losing both the ledger and its marker beside restored observations distrusts every later run', async () => {
+  const dir = await stateDir()
+  const first = await run(dir)
+  const before = await first.observe()
+  await first.persistence.close()
+  removeLedgerAndMarker(dir)
+  for (let restart = 0; restart < 3; restart += 1) {
+    const later = await run(dir)
+    await later.observe()
+    expect(later.store.observation(SCOPE)?.observationSeq).toBe(before)
+    expect(later.store.issuedObservationSeq()).toBeUndefined()
+    await later.persistence.close()
+  }
+  // Losing the catalog rows afterwards does not lift it: the distrust lives in the ledger itself.
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    rmSync(join(dir, `agent-model-catalog.db${suffix}`), { force: true })
+  }
+  const evicted = await run(dir)
+  expect(await evicted.observe()).toBeUndefined()
+})
+
+it('a run that stops before settling a new ledger leaves the decision to the next run', async () => {
+  const dir = await stateDir()
+  const first = await run(dir)
+  const before = await first.observe()
+  await first.persistence.close()
+  removeLedgerAndMarker(dir)
+  // A ledger opened without the catalog being loaded stays pending, and nothing is issued from it.
+  const unsettled = createAgentModelCatalogObservationLedger(dir)
+  expect(unsettled.reserved()).toBeNull()
+  expect(unsettled.reserve(1, 4)).toBeNull()
+  unsettled.close()
+  const next = await run(dir)
+  await next.observe()
+  expect(next.store.observation(SCOPE)?.observationSeq).toBe(before)
+  expect(next.store.issuedObservationSeq()).toBeUndefined()
+})
+
+it('a fresh profile settles its new ledger as trusted', async () => {
+  const dir = await stateDir()
+  const first = await run(dir)
+  expect(await first.observe()).toBe(1)
+  await first.persistence.close()
+  const next = await run(dir)
+  expect(await next.observe()).toBeGreaterThan(1)
+})
+
+it('a ledger written before the state column keeps its trusted reservation', async () => {
+  const dir = await stateDir()
+  writeFileSync(join(dir, 'agent-model-catalog-observation-seq.initialized'), '1')
+  const old = new SyncDatabase(join(dir, LEDGER))
+  old.exec(
+    'CREATE TABLE ledger(id INTEGER PRIMARY KEY CHECK (id = 1), reserved INTEGER NOT NULL CHECK (reserved >= 0))'
+  )
+  old.exec('INSERT INTO ledger(id, reserved) VALUES (1, 40)')
+  old.close()
+  const ledger = createAgentModelCatalogObservationLedger(dir)
+  onTestFinished(() => ledger.close())
+  ledger.settle?.(true)
+  expect(ledger.reserved()).toBe(40)
+  expect(ledger.reserve(1, 4)).toEqual({ start: 41, limit: 44 })
 })

@@ -6,8 +6,11 @@
 export type AgentModelCatalogObservationLedger = {
   /** Whether this process alone may issue from the ledger now; a lost or refused owner issues nothing. */
   owns: () => boolean
-  /** The ledger did not exist when opened, so nothing in it vouches for earlier sequences. */
-  created?: boolean
+  /**
+   * Settles a new ledger's trust once the catalog is loaded: trusted from its start, or, beside
+   * observations it did not issue, distrusted for good. A settled ledger is left as it is.
+   */
+  settle?: (restoredObservations: boolean) => void
   /** Gives up ownership; a process that ends without it is reclaimed as a dead holder. */
   close?: () => void
   /** The recorded reservation (0 when none exists yet), or null when it cannot be trusted. */
@@ -49,9 +52,14 @@ export function createAgentModelCatalogObservationSequence(durable: boolean) {
      * a new one could hand out their numbers again, so nothing is issued or proven.
      */
     reconcile(highestRestored: number): void {
-      if (ledger?.created && highestRestored > 0) {
-        trusted = false
+      if (!ledger) {
+        return
       }
+      ledger.settle?.(highestRestored > 0)
+      const reserved = ledger.reserved()
+      trusted = reserved !== null
+      last = Math.max(last, reserved ?? 0)
+      limit = last
     },
     /**
      * The highest sequence that may exist now, so any later one proves an observation made after

@@ -69,13 +69,26 @@ function openLedger(directory: string, existing: boolean): SyncDatabase {
     if (!existing) {
       db.exec('BEGIN IMMEDIATE')
       db.exec(
-        'CREATE TABLE ledger(id INTEGER PRIMARY KEY CHECK (id = 1), reserved INTEGER NOT NULL CHECK (reserved >= 0))'
+        `CREATE TABLE ledger(id INTEGER PRIMARY KEY CHECK (id = 1), reserved INTEGER NOT NULL CHECK (reserved >= 0), ${stateColumn('pending')})`
       )
-      db.prepare('INSERT INTO ledger(id, reserved) VALUES (1, ?)').run(legacy ?? 0)
+      // A ledger migrated from the legacy file inherits its trust; a brand-new one stays pending until
+      // the catalog shows whether observations it never issued already exist (settle).
+      db.prepare('INSERT INTO ledger(id, reserved, state) VALUES (1, ?, ?)').run(
+        legacy ?? 0,
+        legacy === null ? 'pending' : 'trusted'
+      )
       db.exec('COMMIT')
+    } else if (
+      !db
+        .prepare('PRAGMA table_info(ledger)')
+        .all()
+        .some((c) => c.name === 'state')
+    ) {
+      // Written by a build before the state column, which trusted every ledger it kept.
+      db.exec(`ALTER TABLE ledger ADD COLUMN ${stateColumn('trusted')}`)
     }
-    const reserved = readReserved(db)
-    if (reserved === null || reserved < (legacy ?? 0)) {
+    const row = readRow(db)
+    if (row === null || row.reserved < (legacy ?? 0)) {
       throw new Error('missing or regressed observation reservation')
     }
     return db
@@ -85,11 +98,28 @@ function openLedger(directory: string, existing: boolean): SyncDatabase {
   }
 }
 
-function readReserved(db: SyncDatabase): number | null {
-  const reserved = db.prepare('SELECT reserved FROM ledger WHERE id = 1').get()?.reserved
-  return typeof reserved === 'number' && Number.isSafeInteger(reserved) && reserved >= 0
-    ? reserved
+function stateColumn(initial: 'pending' | 'trusted'): string {
+  return `state TEXT NOT NULL DEFAULT '${initial}' CHECK (state IN ('pending', 'trusted', 'distrusted'))`
+}
+
+type LedgerRow = { reserved: number; state: 'pending' | 'trusted' | 'distrusted' }
+
+function readRow(db: SyncDatabase): LedgerRow | null {
+  const row = db.prepare('SELECT reserved, state FROM ledger WHERE id = 1').get()
+  const reserved = row?.reserved
+  const state = row?.state
+  return typeof reserved === 'number' &&
+    Number.isSafeInteger(reserved) &&
+    reserved >= 0 &&
+    (state === 'pending' || state === 'trusted' || state === 'distrusted')
+    ? { reserved, state }
     : null
+}
+
+/** Only a settled, trusted ledger vouches for its reservation. */
+function readReserved(db: SyncDatabase): number | null {
+  const row = readRow(db)
+  return row?.state === 'trusted' ? row.reserved : null
 }
 
 /**
@@ -117,13 +147,10 @@ export function createAgentModelCatalogObservationLedger(
   } catch {
     lock = null
   }
-  let created = false
   let db: SyncDatabase | null = null
   if (lock) {
     try {
-      const existing = present(path)
-      created = !existing && !present(join(directory, LEGACY_FILE))
-      db = openLedger(directory, existing)
+      db = openLedger(directory, present(path))
     } catch {
       db = null
     }
@@ -131,7 +158,33 @@ export function createAgentModelCatalogObservationLedger(
   const owns = (): boolean => lock !== null && db !== null && !lost
   return {
     owns,
-    created,
+    settle(restoredObservations) {
+      if (!owns()) {
+        return
+      }
+      const ledger = db!
+      try {
+        ledger.exec('BEGIN IMMEDIATE')
+      } catch {
+        return
+      }
+      try {
+        // Decided once and stored: a ledger first settled beside observations it did not issue
+        // stays distrusted through every later restart and catalog eviction.
+        if (readRow(ledger)?.state === 'pending') {
+          ledger
+            .prepare('UPDATE ledger SET state = ? WHERE id = 1')
+            .run(restoredObservations ? 'distrusted' : 'trusted')
+        }
+        ledger.exec('COMMIT')
+      } catch {
+        try {
+          ledger.exec('ROLLBACK')
+        } catch {
+          // The transaction already ended; the stored row stays authoritative.
+        }
+      }
+    },
     reserved() {
       try {
         return owns() ? readReserved(db!) : null
